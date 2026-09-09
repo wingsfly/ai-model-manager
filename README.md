@@ -271,3 +271,13 @@ make test-e2e
 ## License
 
 MIT
+
+## Tools（`tools/`）
+
+单文件 `aim.py` 之外的辅助脚本，处理 aim 命令覆盖不到的场景（手工搬到可移动根后的注册表对齐、清单）：
+
+- `tools/reconcile_backup.py [--apply]`：把可移动根上的模型目录与注册表对齐（canonical=backup + offload=offline；未登记目录自动新建；`--path-fix ID=PATH` 修正主盘错误路径；`--ws-category KEYWORD=CATEGORY` 给 workspace-archive 目录定类别）。默认 dry-run。
+- `tools/set_sources.py <mapping.json> [--apply]`：按 JSON 映射批量设置条目来源并同步 `offload.source`。
+- `tools/inventory_root.py [--root ID] [--notes notes.json]`：按分区输出某个存储根的模型清单（markdown）。
+
+记录见 `docs/records/`（每次大规模迁移/对齐的经过、命令、清单）。
