@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import platform
@@ -331,6 +333,7 @@ class ModelEntry:
     id: str
     name: str = ""
     source: dict = field(default_factory=dict)
+    artifact_manifest: list[dict] = field(default_factory=list)
     format: str = ""
     size_bytes: int = 0
     category: str = ""
@@ -400,6 +403,7 @@ class ScannedModel:
 @dataclass
 class DownloadOptions:
     proxy: str = ""
+    revision: str = ""
     timeout: int = 0
     connect_timeout: int = 0
     retry: int = 0
@@ -2542,6 +2546,7 @@ def _build_download_options(config: dict, args: argparse.Namespace) -> DownloadO
     cfg = config.get("download", {})
     return DownloadOptions(
         proxy=args.proxy if args.proxy is not None else cfg.get("proxy", ""),
+        revision=getattr(args, "revision", "") or "",
         timeout=args.timeout if args.timeout is not None else int(cfg.get("timeout", 0) or 0),
         connect_timeout=args.connect_timeout if args.connect_timeout is not None else int(cfg.get("connect_timeout", 0) or 0),
         retry=args.retry if args.retry is not None else int(cfg.get("retry", 0) or 0),
@@ -3126,6 +3131,14 @@ def op_download(config: dict, registry: Registry, source_str: str,
             print(f"Error: {msg}")
             print("Supported: hf:org/repo, ollama:model:tag, url:https://..., ms:org/repo")
         return EXIT_INVALID_ARGS
+    if options.revision and source.get("type") != "huggingface":
+        message = "--revision is currently supported only for Hugging Face downloads."
+        if json_output:
+            print(json.dumps({"ok": False, "error": {"code": "UNSUPPORTED_REVISION",
+                              "message": message}}, ensure_ascii=False))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        return EXIT_INVALID_ARGS
 
     ok, err_output = _ensure_backend(source["type"], config, json_output, auto_confirm)
     if not ok:
@@ -3290,33 +3303,39 @@ def op_download(config: dict, registry: Registry, source_str: str,
         if percent is not None and percent < progress_state["last_percent"]:
             percent = progress_state["last_percent"]
 
-        speed = progress.get("speed_bps")
-        if isinstance(speed, (int, float)):
-            progress_state["last_speed"] = float(speed)
-        else:
-            speed = progress_state["last_speed"]
-
-        if (speed is None or speed <= 0) and isinstance(downloaded, int):
+        backend_speed = progress.get("speed_bps")
+        speed = (float(backend_speed) if isinstance(backend_speed, (int, float))
+                 else progress_state["last_speed"])
+        rolling_speed = None
+        if isinstance(downloaded, int):
             prev_t = progress_state["last_sample_time"]
             prev_b = progress_state["last_sample_downloaded"]
             if isinstance(prev_t, (int, float)) and now > prev_t and downloaded >= prev_b:
                 dt = now - prev_t
                 db = downloaded - prev_b
                 if dt >= 0.2 and db > 0:
-                    speed = db / dt
-                    progress_state["last_speed"] = speed
-        if isinstance(downloaded, int):
+                    rolling_speed = db / dt
             progress_state["last_sample_time"] = now
             progress_state["last_sample_downloaded"] = downloaded
+        if progress_state["backend_tool"] == "hfd" and rolling_speed is not None:
+            speed = rolling_speed
+        if isinstance(speed, (int, float)) and speed > 0:
+            progress_state["last_speed"] = float(speed)
 
         eta = progress.get("eta_seconds")
-        if isinstance(eta, (int, float)):
+        if progress_state["backend_tool"] == "hfd" and isinstance(total, int) and isinstance(downloaded, int) and isinstance(speed, (int, float)) and speed > 0:
+            eta = max(0.0, (total - downloaded) / speed)
+        elif isinstance(eta, (int, float)):
             progress_state["last_eta"] = float(eta)
         else:
             eta = progress_state["last_eta"]
         if (eta is None or eta < 0) and isinstance(total, int) and isinstance(downloaded, int) and isinstance(speed, (int, float)) and speed > 0:
             eta = max(0.0, (total - downloaded) / speed)
             progress_state["last_eta"] = eta
+
+        if percent is not None and percent >= 100:
+            speed = eta = None
+            progress_state["last_speed"] = progress_state["last_eta"] = None
 
         if percent is None and now - progress_state["last_emit"] < 0.8:
             return
@@ -3499,7 +3518,11 @@ def op_download(config: dict, registry: Registry, source_str: str,
     entry = ModelEntry(
         id=model_id,
         name=name or model_id,
-        source=source,
+        source={**source, **({"requested_revision": options.revision} if options.revision else {})},
+        artifact_manifest=([
+            {"path": str(f.relative_to(dest)), "size_bytes": f.stat().st_size}
+            for f in sorted(dest.rglob("*")) if f.is_file() and not f.is_symlink()
+        ] if storage_mode == "canonical_store" and dest.is_dir() else []),
         format=fmt,
         size_bytes=total_size,
         category=final_category,
@@ -3508,6 +3531,8 @@ def op_download(config: dict, registry: Registry, source_str: str,
         native_cas=(storage_mode == "native_cas"),
         added_at=_now_iso(),
     )
+    if options.revision and re.fullmatch(r"[0-9a-fA-F]{40,64}", options.revision):
+        entry.source["resolved_revision"] = options.revision.lower()
     registry.add(entry)
     registry.save()
 
@@ -3577,12 +3602,86 @@ def _try_install_aria2() -> bool:
     return shutil.which("aria2c") is not None
 
 
+def _scrub_hfd_secret_files(dest: Path) -> None:
+    """Remove credentials persisted by hfd.sh while keeping its resume metadata."""
+    metadata_dir = dest / ".hfd"
+    paths = _hfd_secret_metadata_files(metadata_dir)
+    for path in paths:
+        _scrub_hfd_secret_file(path)
+
+
+def _hfd_secret_metadata_files(metadata_dir: Path) -> list[Path]:
+    if metadata_dir.is_symlink() or not metadata_dir.is_dir():
+        return []
+    return [
+        path for path in [metadata_dir / "last_download_command", *metadata_dir.glob("*_urls.txt")]
+        if path.is_file() and not path.is_symlink() and not path.name.startswith("._")
+    ]
+
+
+def _scrub_hfd_secret_file(path: Path, apply: bool = True) -> tuple[bool, int, bool]:
+    """Redact credentials while preserving the rest of hfd's resume metadata."""
+    try:
+        content = path.read_text(encoding="utf-8")
+        redacted, token_count = re.subn(
+            r"(HF_TOKEN=)[ \t]*[^\s=]+(?=[ \t\r\n]|$)", r"\1", content
+        )
+        redacted, bearer_count = re.subn(
+            r"(?m)^\s*header=Authorization: Bearer .*\n?", "", redacted
+        )
+        changed = redacted != content or (path.stat().st_mode & 0o077) != 0
+        if changed and apply:
+            path.write_text(redacted, encoding="utf-8")
+            path.chmod(0o600)
+        return changed, token_count + bearer_count, False
+    except (OSError, UnicodeError):
+        return False, 0, True
+
+
+def op_scrub_hfd_secrets(config: dict, root_id: str = "", dry_run: bool = True) -> dict:
+    roots = get_roots(config)
+    if root_id:
+        root = get_root_by_id(config, root_id)
+        if root is None:
+            raise ValueError(f"Unknown storage root: {root_id}")
+        roots = [root]
+
+    result = {"dry_run": dry_run, "files_scanned": 0, "files_changed": 0,
+              "secret_values_redacted": 0, "unreadable_files": 0,
+              "unavailable_roots": []}
+    seen: set[str] = set()
+    for root in roots:
+        base = Path(root.path)
+        if not root_available(root):
+            result["unavailable_roots"].append(root.id)
+            continue
+        for directory, dirnames, _ in os.walk(base, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name not in {
+                ".git", ".venv", "venv", "node_modules", "site-packages", "__pycache__"
+            }]
+            metadata_dir = Path(directory) / ".hfd"
+            if ".hfd" not in dirnames:
+                continue
+            dirnames.remove(".hfd")
+            for path in _hfd_secret_metadata_files(metadata_dir):
+                key = str(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                result["files_scanned"] += 1
+                changed, secrets, unreadable = _scrub_hfd_secret_file(path, apply=not dry_run)
+                result["files_changed"] += int(changed)
+                result["secret_values_redacted"] += secrets
+                result["unreadable_files"] += int(unreadable)
+    return result
+
+
 def _download_hf(repo_id: str, dest: Path, config: dict, options: DownloadOptions, job_state: dict, on_progress: Optional[Any] = None) -> DownloadResult:
     tool = config.get("defaults", {}).get("hf_download_tool", "hfd")
     hfd_path = Path(config.get("roots", [{}])[0].get("path", "")) / "hfd.sh"
     backend_name = "hf"
 
-    use_hfd = tool == "hfd" and hfd_path.exists()
+    use_hfd = not options.revision and tool == "hfd" and hfd_path.exists()
     if use_hfd and not shutil.which("aria2c"):
         # hfd.sh hard-requires aria2c. Try a best-effort auto-install; if it can't be installed
         # (no package manager / no sudo) fall through to the `hf` CLI (no aria2c needed) so the
@@ -3599,19 +3698,25 @@ def _download_hf(repo_id: str, dest: Path, config: dict, options: DownloadOption
         # legacy fallback to huggingface-cli
         cmd = ["huggingface-cli", "download", repo_id, "--local-dir", str(dest)]
         backend_name = "huggingface-cli"
+    if options.revision:
+        cmd.extend(["--revision", options.revision])
     cmd.extend(options.backend_args or [])
     env = os.environ.copy()
     if options.proxy:
         env["HTTP_PROXY"] = options.proxy
         env["HTTPS_PROXY"] = options.proxy
-    return _execute_backend_command(
-        cmd=cmd,
-        env=env,
-        options=options,
-        job_state=job_state,
-        backend_tool=backend_name,
-        on_progress=on_progress,
-    )
+    try:
+        return _execute_backend_command(
+            cmd=cmd,
+            env=env,
+            options=options,
+            job_state=job_state,
+            backend_tool=backend_name,
+            on_progress=on_progress,
+        )
+    finally:
+        if backend_name == "hfd":
+            _scrub_hfd_secret_files(dest)
 
 
 def _download_ollama(model_name: str, tag: str, options: DownloadOptions, job_state: dict, on_progress: Optional[Any] = None) -> DownloadResult:
@@ -3773,7 +3878,7 @@ def op_provision(config: dict, registry: Registry, model_id: str,
         return False
 
     # Find canonical store path
-    canonical_path = Path(root.path) / entry.canonical.get("path", "")
+    canonical_path = _canonical_abs(config, entry)
     if not canonical_path.exists():
         print(f"Error: Canonical path does not exist: {canonical_path}")
         print(f"  Run 'aim scan' to update registry, or check the model location.")
@@ -3821,8 +3926,44 @@ def op_unprovision(config: dict, registry: Registry, model_id: str, engine: str)
     return bool(removed)
 
 
-def _canonical_abs(root, entry) -> Path:
-    return Path(root.path) / entry.canonical.get("path", "")
+def _canonical_abs(config: dict, entry: ModelEntry) -> Path:
+    root_id = entry.canonical.get("root") or get_primary_root(config).id
+    root = get_root_by_id(config, root_id)
+    if root is None:
+        raise ValueError(f"Unknown canonical root '{root_id}' for model '{entry.id}'")
+    path = Path(entry.canonical.get("path", ""))
+    if path.is_absolute():
+        root_path = Path(root.path).resolve()
+        resolved = path.resolve()
+        if resolved != root_path and root_path not in resolved.parents:
+            raise ValueError(f"Absolute canonical path for model '{entry.id}' is outside root '{root_id}': {path}")
+        return resolved
+    return Path(root.path) / path
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    a, b = first.expanduser().resolve(), second.expanduser().resolve()
+    return a == b or a in b.parents or b in a.parents
+
+
+def _validate_config(config: dict, registry: Registry) -> list[dict]:
+    issues = []
+    roots = get_roots(config)
+    for index, root in enumerate(roots):
+        for other in roots[index + 1:]:
+            if _paths_overlap(Path(root.path), Path(other.path)):
+                issues.append({"type": "overlapping_roots", "roots": [root.id, other.id],
+                               "paths": [root.path, other.path]})
+    for model in registry.models:
+        canonical = Path(model.canonical.get("path", ""))
+        if canonical.is_absolute():
+            try:
+                _canonical_abs(config, model)
+            except ValueError as exc:
+                issues.append({"type": "absolute_canonical_outside_root", "model": model.id,
+                               "root": model.canonical.get("root", ""),
+                               "path": str(canonical), "message": str(exc)})
+    return issues
 
 
 def op_link(config: dict, registry: Registry, model_id: str, external_path: str,
@@ -3843,7 +3984,7 @@ def op_link(config: dict, registry: Registry, model_id: str, external_path: str,
         if link_type == "reference":
             print("Error: --create needs --type symlink|hardlink (reference records a path only).")
             return False
-        canonical = _canonical_abs(get_primary_root(config), entry)
+        canonical = _canonical_abs(config, entry)
         if not canonical.exists():
             print(f"Error: canonical path missing (run scan?): {canonical}")
             return False
@@ -3887,7 +4028,7 @@ def op_link_scan(config: dict, registry: Registry, scan_roots: list[str],
     root and register each against the model it points at. Dry-run unless ``apply``."""
     root = get_primary_root(config)
     ai = str(Path(root.path).resolve())
-    canon = {str(_canonical_abs(root, m).resolve()): m.id for m in registry.models}
+    canon = {str(_canonical_abs(config, m).resolve()): m.id for m in registry.models}
     found = registered = 0
     for raw in scan_roots:
         r = Path(raw).expanduser()
@@ -3957,7 +4098,7 @@ def op_delete(config: dict, registry: Registry, model_id: str, force: bool = Fal
         print(f"  Removed link: {p['target']}")
 
     # Remove canonical store copy
-    canonical = Path(root.path) / entry.canonical.get("path", "")
+    canonical = _canonical_abs(config, entry)
     if canonical.exists() and STORE_DIR in str(canonical):
         if canonical.is_dir():
             shutil.rmtree(canonical)
@@ -4442,18 +4583,207 @@ def _quick_hash(path: Path) -> str:
     return h.hexdigest()
 
 
-def op_verify(config: dict, registry: Registry, fix: bool = False) -> list[dict]:
-    """Verify all provisions have valid links."""
+def _verify_native_model(model: ModelEntry, canonical: Path) -> list[dict]:
+    issues = []
+    source_type = model.source.get("type", "")
+    if not canonical.exists():
+        return [{"model": model.id, "type": "missing_canonical", "path": str(canonical)}]
+
+    if source_type == "huggingface":
+        refs_main = canonical / "refs" / "main"
+        if not refs_main.is_file():
+            return [{"model": model.id, "type": "missing_ref", "path": str(refs_main)}]
+        try:
+            commit = refs_main.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            commit = ""
+        if not commit:
+            return [{"model": model.id, "type": "missing_ref", "path": str(refs_main)}]
+        snapshot = canonical / "snapshots" / commit
+        if not snapshot.is_dir():
+            return [{"model": model.id, "type": "dangling_ref", "path": str(snapshot)}]
+
+        weights = []
+        for path in snapshot.rglob("*"):
+            if path.is_symlink() and not path.exists():
+                issues.append({"model": model.id, "type": "broken_snapshot_file", "path": str(path)})
+            elif path.is_file() and path.suffix.lower() in {
+                ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt"
+            }:
+                try:
+                    if path.stat().st_size > 0:
+                        weights.append(path)
+                except OSError:
+                    issues.append({"model": model.id, "type": "missing_snapshot_file", "path": str(path)})
+        if not weights:
+            issues.append({"model": model.id, "type": "missing_weight", "path": str(snapshot)})
+        return issues
+
+    if source_type == "modelscope":
+        files = [path for path in canonical.rglob("*") if path.is_file()]
+        metadata = {"configuration.json", "config.json", "model_index.json"}
+        if not any(path.name.lower() in metadata for path in files):
+            issues.append({"model": model.id, "type": "missing_metadata", "path": str(canonical)})
+        weight_suffixes = {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt"}
+        if not any(path.suffix.lower() in weight_suffixes and path.stat().st_size > 0
+                   for path in files):
+            issues.append({"model": model.id, "type": "missing_weight", "path": str(canonical)})
+        return issues
+
+    if source_type == "ollama":
+        if not canonical.is_file():
+            return [{"model": model.id, "type": "missing_manifest", "path": str(canonical)}]
+        try:
+            manifest = json.loads(canonical.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return [{"model": model.id, "type": "invalid_manifest", "path": str(canonical)}]
+        models_root = _ollama_models_root(canonical)
+        layers = manifest.get("layers") or []
+        for layer in layers:
+            digest = layer.get("digest", "").replace(":", "-")
+            blob = models_root / "blobs" / digest
+            if not digest or not blob.is_file():
+                issues.append({"model": model.id, "type": "missing_blob", "path": str(blob)})
+        if not layers:
+            issues.append({"model": model.id, "type": "missing_weight", "path": str(canonical)})
+        return issues
+
+    paths = [canonical] if canonical.is_file() else [p for p in canonical.rglob("*") if p.is_file()]
+    if not any(p.stat().st_size > 0 for p in paths):
+        issues.append({"model": model.id, "type": "missing_weight", "path": str(canonical)})
+    return issues
+
+
+def _hf_cache_orphan_issues(repo_dir: Path, model_id: str) -> list[dict]:
+    issues = []
+    refs_dir = repo_dir / "refs"
+    referenced_snapshots: set[str] = set()
+    if refs_dir.is_dir():
+        for ref in refs_dir.rglob("*"):
+            if not ref.is_file():
+                continue
+            try:
+                commit = ref.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                continue
+            if commit:
+                referenced_snapshots.add(commit)
+                if not (repo_dir / "snapshots" / commit).is_dir():
+                    issues.append({"model": model_id, "type": "dangling_ref", "path": str(ref)})
+
+    snapshots_dir = repo_dir / "snapshots"
+    referenced_blobs: set[Path] = set()
+    if snapshots_dir.is_dir():
+        for snapshot in snapshots_dir.iterdir():
+            if not snapshot.is_dir():
+                continue
+            if snapshot.name not in referenced_snapshots:
+                issues.append({"model": model_id, "type": "stale_snapshot", "path": str(snapshot)})
+            for path in snapshot.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.parent == (repo_dir / "blobs").resolve():
+                    referenced_blobs.add(resolved)
+
+    blobs_dir = repo_dir / "blobs"
+    if blobs_dir.is_dir():
+        for blob in blobs_dir.iterdir():
+            if not blob.is_file() or blob.name.startswith("._"):
+                continue
+            if blob.name.endswith(".incomplete"):
+                issues.append({"model": model_id, "type": "partial_download", "path": str(blob)})
+            elif blob.resolve() not in referenced_blobs:
+                issues.append({"model": model_id, "type": "unreferenced_blob", "path": str(blob)})
+    return issues
+
+
+def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: bool = False,
+              files: bool = False) -> list[dict]:
+    """Verify canonical assets and provisions without modifying model data."""
     root = get_primary_root(config)
     issues = []
 
     for model in registry.models:
-        if model.native_cas:
+        try:
+            canonical_asset = _canonical_abs(config, model)
+        except ValueError as exc:
+            issues.append({"model": model.id, "type": "invalid_canonical_path",
+                           "message": str(exc), "path": model.canonical.get("path", "")})
             continue
+        if files:
+            if not model.artifact_manifest and not model.native_cas:
+                issues.append({"model": model.id, "type": "artifact_manifest_missing"})
+            try:
+                canonical_for_manifest = canonical_asset.resolve()
+            except OSError:
+                issues.append({"model": model.id, "type": "invalid_canonical_path"})
+                canonical_for_manifest = None
+            for item in model.artifact_manifest:
+                if canonical_for_manifest is None:
+                    break
+                artifact = (canonical_for_manifest / item.get("path", "")).resolve()
+                if artifact != canonical_for_manifest and canonical_for_manifest not in artifact.parents:
+                    issues.append({"model": model.id, "type": "invalid_artifact_manifest_path",
+                                   "path": item.get("path", "")})
+                    continue
+                if not artifact.is_file():
+                    issues.append({"model": model.id, "type": "artifact_missing",
+                                   "path": str(artifact)})
+                elif artifact.stat().st_size != item.get("size_bytes"):
+                    issues.append({"model": model.id, "type": "artifact_size_mismatch",
+                                   "path": str(artifact), "expected_bytes": item.get("size_bytes"),
+                                   "actual_bytes": artifact.stat().st_size})
+        if metadata:
+            try:
+                model_path = _canonical_abs(config, model)
+            except ValueError:
+                model_path = None
+            repo_id = model.source.get("repo_id") or model.name or model.id
+            category, category_source = classify_model(
+                repo_id, model_dir=model_path, source_type=model.source.get("type", ""))
+            if (category and category != model.category
+                    and model.category_source != "manual"
+                    and _CATEGORY_SOURCE_RANK.get(category_source, 0)
+                    > _CATEGORY_SOURCE_RANK.get(model.category_source, 0)):
+                issues.append({"model": model.id, "type": "category_drift",
+                               "registered": model.category, "detected": category,
+                               "category_source": category_source})
         if is_offloaded(model):
-            continue  # offloaded to a removable root — not a missing-canonical error
+            root_id = model.offload.get("root") or model.canonical.get("root", "")
+            archive_root = get_root_by_id(config, root_id)
+            if archive_root is None:
+                issues.append({"model": model.id, "type": "unknown_root", "root": root_id})
+            elif not root_available(archive_root):
+                issues.append({"model": model.id, "type": "root_unavailable", "root": root_id,
+                               "path": archive_root.path})
+            else:
+                if not canonical_asset.exists():
+                    issues.append({"model": model.id, "type": "missing_archive", "path": str(canonical_asset)})
+            continue
 
-        canonical = Path(root.path) / model.canonical.get("path", "")
+        if model.native_cas:
+            try:
+                canonical = canonical_asset
+            except ValueError:
+                issues.append({"model": model.id, "type": "unknown_root",
+                               "root": model.canonical.get("root", "")})
+                continue
+            root_id = model.canonical.get("root") or root.id
+            model_root = get_root_by_id(config, root_id)
+            if model_root is None:
+                issues.append({"model": model.id, "type": "unknown_root", "root": root_id})
+            elif not root_available(model_root):
+                issues.append({"model": model.id, "type": "root_unavailable", "root": root_id,
+                               "path": model_root.path})
+            else:
+                issues.extend(_verify_native_model(model, canonical))
+            continue
+
+        canonical = canonical_asset
         if not canonical.exists():
             issues.append({"model": model.id, "type": "missing_canonical", "path": str(canonical)})
             continue
@@ -4509,7 +4839,7 @@ def op_verify(config: dict, registry: Registry, fix: bool = False) -> list[dict]
     for model in registry.models:
         if not model.external_links or is_offloaded(model):
             continue
-        canonical = _canonical_abs(get_primary_root(config), model).resolve()
+        canonical = _canonical_abs(config, model).resolve()
         for e in model.external_links:
             ext = Path(e.get("path", ""))
             if not ext.exists() and not ext.is_symlink():
@@ -4555,7 +4885,7 @@ def op_verify(config: dict, registry: Registry, fix: bool = False) -> list[dict]
             if issue.get("error") in ("missing", "dangling_symlink", "wrong_target", "wrong_symlink_target"):
                 model = registry.find(issue["model"])
                 if model:
-                    canonical = Path(root.path) / model.canonical.get("path", "")
+                    canonical = _canonical_abs(config, model)
                     if canonical.exists():
                         prov = issue.get("provision", {})
                         target = Path(root.path) / prov.get("target", "")
@@ -4581,16 +4911,30 @@ def op_verify(config: dict, registry: Registry, fix: bool = False) -> list[dict]
     return issues
 
 
-def op_orphans(config: dict, registry: Registry, engine_filter: str = "") -> list[dict]:
+def op_orphans(config: dict, registry: Registry, engine_filter: str = "",
+               json_output: bool = False) -> list[dict]:
     """Find files in engine directories that are not registered."""
     root = get_primary_root(config)
     orphans = []
     registered_paths = set()
+    registered_sources: set[tuple[str, str]] = set()
+
+    if engine_filter and engine_filter not in config.get("engines", {}):
+        if not json_output:
+            print(f"Error: Unknown engine '{engine_filter}'.", file=sys.stderr)
+        return [{"type": "unknown_engine", "engine": engine_filter}]
 
     for model in registry.models:
-        cp = model.canonical.get("path", "")
-        if cp:
-            registered_paths.add(str(Path(root.path) / cp))
+        try:
+            registered_paths.add(str(_canonical_abs(config, model).resolve()))
+        except (OSError, ValueError):
+            pass
+        source = model.source or {}
+        if source.get("type") and source.get("repo_id"):
+            registered_sources.add((source["type"], source["repo_id"].lower()))
+        for shim in (model.storage or {}).get("shims", []):
+            if shim.get("tool") and shim.get("reconstruct", {}).get("repo_id"):
+                registered_sources.add((shim["tool"], shim["reconstruct"]["repo_id"].lower()))
         for p in model.provisions:
             registered_paths.add(str(Path(root.path) / p["target"]))
 
@@ -4598,8 +4942,42 @@ def op_orphans(config: dict, registry: Registry, engine_filter: str = "") -> lis
 
     for eng_name in engines:
         eng_cfg = config.get("engines", {}).get(eng_name, {})
-        if not eng_cfg.get("enabled", True) or eng_cfg.get("native_cas", False):
+        if not eng_cfg.get("enabled", True):
             continue
+
+        if eng_cfg.get("native_cas", False):
+            if eng_name not in ADAPTERS:
+                continue
+            try:
+                scanned_models = get_adapter(eng_name, config, root).scan()
+            except (OSError, ValueError, KeyError):
+                continue
+            for scanned in scanned_models:
+                path = Path(scanned.path)
+                source = scanned.source or {}
+                source_key = (source.get("type", eng_name), source.get("repo_id", "").lower())
+                try:
+                    path_key = str(path.resolve())
+                except OSError:
+                    path_key = str(path)
+                if path_key in registered_paths or source_key in registered_sources:
+                    continue
+                check = ModelEntry(
+                    id=scanned.id, name=scanned.name, source=source,
+                    canonical={"root": root.id, "path": str(path)}, native_cas=True,
+                )
+                integrity_issues = _verify_native_model(check, path)
+                if integrity_issues:
+                    for issue in integrity_issues:
+                        issue["engine"] = eng_name
+                        orphans.append(issue)
+                else:
+                    orphans.append({"path": str(path), "engine": eng_name,
+                                    "size": scanned.size_bytes, "type": "unregistered_repo"})
+                if source.get("type") == "huggingface":
+                    orphans.extend(_hf_cache_orphan_issues(path, scanned.id))
+            continue
+
         eng_dir = Path(root.path) / eng_cfg.get("model_dir", "")
         if not eng_dir.exists():
             continue
@@ -4622,12 +5000,19 @@ def op_orphans(config: dict, registry: Registry, engine_filter: str = "") -> lis
                     "size": f.stat().st_size,
                 })
 
+    if json_output:
+        return orphans
     if not orphans:
         print("No orphaned files found.")
     else:
         print(f"Found {len(orphans)} orphaned file(s):")
         for o in orphans:
-            print(f"  [{o['engine']}] {o['path']} ({format_size(o['size'])})")
+            engine = o.get("engine", "?")
+            kind = o.get("type", "orphan")
+            path = o.get("path", "")
+            size = o.get("size")
+            size_text = f" ({format_size(size)})" if isinstance(size, int) else ""
+            print(f"  [{engine}] {kind}: {path}{size_text}")
 
     return orphans
 
@@ -4837,9 +5222,19 @@ def op_organize(config: dict, registry: Registry, model_id: str = "",
     return organized
 
 
-def op_root_add(config: dict, path: str, label: str = "", removable: bool = False) -> None:
+def op_root_add(config: dict, path: str, label: str = "", removable: bool = False,
+                json_output: bool = False) -> bool:
     """Add a new storage root."""
     root_path = Path(path).expanduser().resolve()
+    for existing in get_roots(config):
+        existing_path = Path(existing.path).expanduser().resolve()
+        if _paths_overlap(root_path, existing_path):
+            message = f"Storage roots overlap: '{root_path}' and '{existing_path}'."
+            if json_output:
+                print(json.dumps({"ok": False, "error": {"code": "overlapping_roots", "message": message}}))
+            else:
+                print(f"Error: {message}", file=sys.stderr)
+            return False
     if not root_path.exists():
         root_path.mkdir(parents=True)
 
@@ -4858,11 +5253,28 @@ def op_root_add(config: dict, path: str, label: str = "", removable: bool = Fals
     StorageRoot(id=rid, path=str(root_path)).store_path.mkdir(parents=True, exist_ok=True)
 
     save_config(config)
-    print(f"Added root: {rid} → {root_path}")
+    if json_output:
+        print(json.dumps({"ok": True, "root": new_root}, ensure_ascii=False))
+    else:
+        print(f"Added root: {rid} → {root_path}")
+    return True
 
 
-def op_root_list(config: dict) -> None:
+def op_root_list(config: dict, json_output: bool = False) -> None:
     """List all storage roots with disk usage."""
+    if json_output:
+        rows = []
+        for r in config.get("roots", []):
+            row = {**r, "available": Path(r["path"]).exists()}
+            try:
+                usage = shutil.disk_usage(r["path"])
+                row.update({"used_bytes": usage.used, "free_bytes": usage.free,
+                            "total_bytes": usage.total})
+            except OSError:
+                row.update({"used_bytes": None, "free_bytes": None, "total_bytes": None})
+            rows.append(row)
+        print(json.dumps({"ok": True, "roots": rows}, ensure_ascii=False))
+        return
     print(f"{'ID':<15} {'Label':<20} {'Path':<40} {'Used':<12} {'Free':<12}")
     print("─" * 99)
     for r in config.get("roots", []):
@@ -5611,6 +6023,7 @@ def display_model_info(model: ModelEntry, show_provisions: bool = False) -> None
     print(f"ID:         {model.id}")
     print(f"Name:       {model.name}")
     print(f"Category:   {model.category}")
+    print(f"Category source: {model.category_source or 'unknown'}")
     print(f"Format:     {model.format}")
     print(f"Size:       {format_size(model.size_bytes)}")
     print(f"Source:     {json.dumps(model.source)}")
@@ -5635,9 +6048,34 @@ def display_model_info(model: ModelEntry, show_provisions: bool = False) -> None
             print(f"  [{e.get('link_type', '?')}] {e.get('consumer', '?')}: {e.get('path', '?')}")
 
 
-def display_status(config: dict, registry: Registry, group_by: str = "engine") -> None:
+def display_status(config: dict, registry: Registry, group_by: str = "engine",
+                   json_output: bool = False) -> None:
     models = registry.models
     root = get_primary_root(config)
+
+    logical_bytes = sum(m.size_bytes for m in models)
+    online_bytes = sum(m.size_bytes for m in models if not is_offloaded(m))
+    offline_bytes = sum(m.size_bytes for m in models if is_offloaded(m))
+    per_root = []
+    for storage_root in get_roots(config):
+        root_models = [m for m in models
+                       if (m.offload.get("root") if is_offloaded(m) else m.canonical.get("root", "primary")) == storage_root.id]
+        per_root.append({"id": storage_root.id, "path": storage_root.path,
+                         "model_count": len(root_models),
+                         "logical_model_bytes": sum(m.size_bytes for m in root_models),
+                         "available": root_available(storage_root)})
+    summary = {
+        "version": VERSION,
+        "model_count": len(models),
+        "logical_model_bytes": logical_bytes,
+        "online_physical_bytes_estimate": online_bytes,
+        "offline_archive_bytes_estimate": offline_bytes,
+        "external_consumer_count": sum(len(m.external_links) for m in models),
+        "roots": per_root,
+    }
+    if json_output:
+        print(json.dumps(summary, ensure_ascii=False))
+        return
 
     print(f"aim v{VERSION} — AI Model Manager")
     print(f"Primary root: {root.path}")
@@ -5647,16 +6085,23 @@ def display_status(config: dict, registry: Registry, group_by: str = "engine") -
     except OSError:
         pass
 
-    total_size = sum(m.size_bytes for m in models)
-    print(f"Models: {len(models)} registered, {format_size(total_size)} total")
+    print(f"Models: {len(models)} registered")
+    print(f"Logical model bytes: {format_size(logical_bytes)}")
+    print(f"Online model bytes (estimate): {format_size(online_bytes)}")
+    print(f"Offline archive bytes (estimate): {format_size(offline_bytes)}")
+    print(f"Registered external consumers: {summary['external_consumer_count']}")
     print()
 
     if group_by == "engine":
         groups: dict[str, list[ModelEntry]] = {}
         for m in models:
-            engines = _get_engines(m)
+            engines = _get_engines(m) - {"unprovisioned"}
             for e in engines:
                 groups.setdefault(e, []).append(m)
+
+        unprovisioned = [m for m in models if not _get_engines(m) - {"unprovisioned"}]
+        if unprovisioned:
+            print(f"Lifecycle: {len(unprovisioned)} unprovisioned model(s)")
 
         print(f"{'Engine':<18} {'Models':<8} {'Size':<14}")
         print("─" * 40)
@@ -5703,6 +6148,7 @@ def build_parser() -> argparse.ArgumentParser:
     # scan
     p = sub.add_parser("scan", help="Scan engine directories for models")
     p.add_argument("--engine", type=str, default="", help="Scan specific engine only")
+    p.add_argument("--json", action="store_true", dest="json_output")
 
     # recategorize
     p = sub.add_parser("recategorize", help="Re-classify model categories from their shipped metadata")
@@ -5731,10 +6177,13 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     p = sub.add_parser("status", help="Storage overview")
     p.add_argument("--by", choices=["engine", "category", "root"], default="engine", help="Group by")
+    p.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
 
     # resolve
     p = sub.add_parser("resolve", help="Resolve model to absolute path")
-    p.add_argument("model_id", type=str)
+    p.add_argument("model_id", nargs="?", default="", type=str,
+                   help="Model ID or source expression such as hf:org/repo")
+    p.add_argument("--source", type=str, default="", help="Resolve by source expression (hf:org/repo or ms:org/repo)")
     p.add_argument("--engine", type=str, default="", help="Prefer provision path for engine")
     p.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
 
@@ -5745,6 +6194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", type=str, default="", help="Custom model ID")
     p.add_argument("--category", type=str, default="", help="Model category")
     p.add_argument("--path", type=str, default="", help="Explicit destination path")
+    p.add_argument("--revision", type=str, default="", help="Source revision (Hugging Face)")
     p.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
     p.add_argument("--proxy", type=str, default=None, help="Proxy URL (http/https/socks5)")
     p.add_argument("--timeout", type=int, default=None, help="Transfer timeout in seconds")
@@ -5814,13 +6264,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path", type=str)
     p.add_argument("--label", type=str, default="", help="Human-readable label")
     p.add_argument("--removable", action="store_true", help="Mark as external/removable drive (for offload)")
-    root_sub.add_parser("list", help="List storage roots")
+    p.add_argument("--json", action="store_true", dest="json_output")
+    p = root_sub.add_parser("list", help="List storage roots")
+    p.add_argument("--json", action="store_true", dest="json_output")
 
     # migrate
     p = sub.add_parser("migrate", help="Migrate model to another root")
     p.add_argument("model_id", nargs="?", default="", type=str)
     p.add_argument("--to", type=str, required=True, dest="to_root", help="Target root ID")
     p.add_argument("--category", type=str, default="", help="Migrate all models in category")
+    p.add_argument("--json", action="store_true", dest="json_output")
 
     # offload / restore (offline-aware archival to a removable root)
     p = sub.add_parser("offload", help="Archive a model to a removable root (offline), or restore it")
@@ -5883,10 +6336,14 @@ def build_parser() -> argparse.ArgumentParser:
     # verify
     p = sub.add_parser("verify", help="Verify link integrity")
     p.add_argument("--fix", action="store_true", help="Attempt to fix issues")
+    p.add_argument("--metadata", action="store_true", help="Also report category metadata drift")
+    p.add_argument("--files", action="store_true", help="Verify recorded artifact file manifest")
+    p.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
 
     # orphans
     p = sub.add_parser("orphans", help="Find unregistered model files")
     p.add_argument("--engine", type=str, default="", help="Check specific engine")
+    p.add_argument("--json", action="store_true", dest="json_output")
 
     # organize
     p = sub.add_parser("organize", help="Move models into canonical store")
@@ -5898,6 +6355,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg = sub.add_parser("config", help="Show/edit configuration")
     cfg_sub = p_cfg.add_subparsers(dest="config_command")
     cfg_sub.add_parser("show", help="Show current configuration")
+    p = cfg_sub.add_parser("validate", help="Validate storage roots and canonical paths")
+    p.add_argument("--json", action="store_true", dest="json_output")
 
     # env
     p_env = sub.add_parser("env", help="Detect/manage download-source environment variables")
@@ -5922,6 +6381,15 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("-y", "--yes", dest="auto_confirm", action="store_true")
     ps.add_argument("--json", dest="json_output", action="store_true")
 
+    # security
+    p_security = sub.add_parser("security", help="Audit and clean local credential traces")
+    security_sub = p_security.add_subparsers(dest="security_command")
+    ps = security_sub.add_parser("scrub-secrets", help="Redact credentials from hfd resume metadata")
+    ps.add_argument("--root", type=str, default="", help="Storage root ID (default: all roots)")
+    ps.add_argument("--dry-run", action="store_true", help="Report affected files without changing them")
+    ps.add_argument("--apply", action="store_true", help="Apply redaction (default: report only)")
+    ps.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
+
     return parser
 
 
@@ -5944,9 +6412,20 @@ def main() -> int:
     cmd = args.command
 
     if cmd == "scan":
-        scanned = op_scan(config, registry, args.engine)
-        print(f"\nScanned {len(scanned)} model(s) across engines.")
-        print(f"Registry now has {len(registry.models)} model(s).")
+        scan_output = io.StringIO() if args.json_output else None
+        if scan_output:
+            with contextlib.redirect_stdout(scan_output):
+                scanned = op_scan(config, registry, args.engine)
+        else:
+            scanned = op_scan(config, registry, args.engine)
+        if args.json_output:
+            print(json.dumps({"ok": True, "scanned_count": len(scanned),
+                              "registry_count": len(registry.models),
+                              "diagnostics": scan_output.getvalue().splitlines(),
+                              "models": [asdict(m) for m in scanned]}, ensure_ascii=False))
+        else:
+            print(f"\nScanned {len(scanned)} model(s) across engines.")
+            print(f"Registry now has {len(registry.models)} model(s).")
 
     elif cmd == "list":
         engine = args.for_engine or args.engine
@@ -5966,6 +6445,12 @@ def main() -> int:
         else:
             # try fuzzy search
             matches = registry.search(args.model_id)
+            if args.json_output:
+                print(json.dumps({"ok": False, "error": {
+                    "code": "model_not_found", "message": f"Model '{args.model_id}' not found.",
+                    "details": {"suggestions": [m.id for m in matches[:5]]},
+                }}, ensure_ascii=False))
+                return EXIT_FAILED
             if matches:
                 print(f"Model '{args.model_id}' not found. Did you mean:")
                 for m in matches[:5]:
@@ -5974,34 +6459,86 @@ def main() -> int:
                 print(f"Model '{args.model_id}' not found.")
 
     elif cmd == "status":
-        display_status(config, registry, group_by=args.by)
+        display_status(config, registry, group_by=args.by, json_output=args.json_output)
 
     elif cmd == "resolve":
-        model = registry.find(args.model_id)
-        if not model:
-            matches = registry.search(args.model_id)
-            if matches:
-                print(f"Model '{args.model_id}' not found. Did you mean:", file=sys.stderr)
-                for m in matches[:5]:
-                    print(f"  {m.id}", file=sys.stderr)
+        def resolve_error(code: str, message: str, details: Optional[dict] = None) -> int:
+            if args.json_output:
+                print(json.dumps({"ok": False, "error": {
+                    "code": code, "message": message, "details": details or {}
+                }}, ensure_ascii=False))
             else:
-                print(f"Model '{args.model_id}' not found.", file=sys.stderr)
-            sys.exit(1)
-        root = get_primary_root(config)
+                print(f"Error: {message}", file=sys.stderr)
+            return EXIT_FAILED
+
+        reference = args.source or args.model_id
+        model = registry.find(reference)
+        if not model and reference:
+            source_expr = reference
+            source_type = ""
+            if ":" in source_expr:
+                prefix, repo_id = source_expr.split(":", 1)
+                source_type = {"hf": "huggingface", "ms": "modelscope"}.get(prefix.lower(), prefix.lower())
+            else:
+                repo_id = source_expr
+            source_matches = [m for m in registry.models
+                              if m.source.get("repo_id", "").casefold() == repo_id.casefold()
+                              and (not source_type or m.source.get("type", "").casefold() == source_type)]
+            if len(source_matches) == 1:
+                model = source_matches[0]
+            elif len(source_matches) > 1:
+                return resolve_error("ambiguous_source", f"Source '{reference}' matches multiple models.", {
+                    "matches": [m.id for m in source_matches]
+                })
+        if not model:
+            matches = registry.search(reference)
+            return resolve_error(
+                "model_not_found",
+                f"Model or source '{reference}' not found.",
+                {"suggestions": [m.id for m in matches[:5]]},
+            )
+        if is_offloaded(model):
+            try:
+                archive_path = _canonical_abs(config, model)
+            except ValueError as ex:
+                return resolve_error("unknown_root", str(ex))
+            return resolve_error("model_offline", f"Model '{model.id}' is offloaded and unavailable.", {
+                "root": model.offload.get("root", model.canonical.get("root", "")),
+                "archive_path": str(archive_path),
+            })
         # Prefer provision path for the requested engine
         resolved = ""
+        resolved_root = get_primary_root(config)
         if args.engine and model.provisions:
             for p in model.provisions:
                 if p.get("engine") == args.engine:
-                    resolved = str(Path(root.path) / p["target"])
+                    resolved = str(Path(resolved_root.path) / p["target"])
                     break
         # Fall back to canonical path
         if not resolved:
-            resolved = str(Path(root.path) / model.canonical.get("path", ""))
+            root_id = model.canonical.get("root") or resolved_root.id
+            resolved_root = get_root_by_id(config, root_id)
+            if resolved_root is None:
+                return resolve_error("unknown_root", f"Unknown canonical root '{root_id}'.", {
+                    "root": root_id
+                })
+            try:
+                resolved = str(_canonical_abs(config, model))
+            except ValueError as ex:
+                return resolve_error("invalid_canonical_path", str(ex))
+        if not root_available(resolved_root):
+            return resolve_error("root_unavailable", f"Storage root '{resolved_root.id}' is not mounted.", {
+                "root": resolved_root.id, "path": resolved_root.path
+            })
         resolved = str(Path(resolved).resolve())
+        if not Path(resolved).exists():
+            return resolve_error("model_path_missing", f"Model path does not exist: {resolved}", {
+                "path": resolved
+            })
         if args.json_output:
             weight_file = _resolve_weight_file(Path(resolved), model.format)
             out = model.to_dict()
+            out["ok"] = True
             out["path"] = resolved
             out["resolved_file"] = weight_file
             out["engines"] = sorted(_get_engines(model))
@@ -6092,23 +6629,35 @@ def main() -> int:
 
     elif cmd == "root":
         if args.root_command == "add":
-            op_root_add(config, args.path, label=args.label, removable=args.removable)
+            ok = op_root_add(config, args.path, label=args.label, removable=args.removable,
+                             json_output=args.json_output)
+            return EXIT_OK if ok else EXIT_FAILED
         elif args.root_command == "list":
-            op_root_list(config)
+            op_root_list(config, json_output=args.json_output)
         else:
             print("Usage: aim root {add|list}")
 
     elif cmd == "migrate":
-        if args.category and not args.model_id:
-            models = registry.list_models(category=args.category)
-            for m in models:
-                if not m.native_cas:
-                    op_migrate(config, registry, m.id, args.to_root)
-        elif args.model_id:
-            op_migrate(config, registry, args.model_id, args.to_root)
-        else:
+        if not args.category and not args.model_id:
             print("Usage: aim migrate MODEL_ID --to ROOT_ID")
             print("       aim migrate --category CAT --to ROOT_ID")
+            return EXIT_INVALID_ARGS
+        migrate_output = io.StringIO() if args.json_output else None
+        migrated, failed = [], []
+        targets = registry.list_models(category=args.category) if args.category else [registry.find(args.model_id)]
+        if args.model_id and not targets[0]:
+            failed.append(args.model_id)
+        for model in (m for m in targets if m is not None):
+            if migrate_output is not None:
+                with contextlib.redirect_stdout(migrate_output), contextlib.redirect_stderr(migrate_output):
+                    ok = op_migrate(config, registry, model.id, args.to_root)
+            else:
+                ok = op_migrate(config, registry, model.id, args.to_root)
+            (migrated if ok else failed).append(model.id)
+        if args.json_output:
+            print(json.dumps({"ok": not failed, "migrated": migrated, "failed": failed,
+                              "diagnostics": migrate_output.getvalue().splitlines()}, ensure_ascii=False))
+            return EXIT_OK if not failed else EXIT_FAILED
 
     elif cmd == "offload":
         if args.offload_list or (not args.model_id and not args.to_root and not args.restore):
@@ -6176,10 +6725,32 @@ def main() -> int:
         op_dedup(config, registry, scan_only=not args.dedup_apply)
 
     elif cmd == "verify":
-        op_verify(config, registry, fix=args.fix)
+        if getattr(args, "json_output", False):
+            verify_output = io.StringIO()
+            with contextlib.redirect_stdout(verify_output):
+                issues = op_verify(config, registry, fix=args.fix, metadata=args.metadata, files=args.files)
+            print(json.dumps({"ok": not issues, "issues": issues,
+                              "diagnostics": verify_output.getvalue().splitlines()}, ensure_ascii=False))
+        else:
+            issues = op_verify(config, registry, fix=args.fix, metadata=args.metadata, files=args.files)
+        if not args.json_output and issues:
+            print(f"Found {len(issues)} issue(s):")
+            for issue in issues:
+                print(f"  {issue}")
+        elif not args.json_output and not issues:
+            print("All checks passed.")
+        return EXIT_OK if not issues else EXIT_FAILED
 
     elif cmd == "orphans":
-        op_orphans(config, registry, engine_filter=args.engine)
+        issues = op_orphans(config, registry, engine_filter=args.engine,
+                            json_output=args.json_output)
+        if any(issue.get("type") == "unknown_engine" for issue in issues):
+            if args.json_output:
+                print(json.dumps({"ok": False, "error": {"code": "unknown_engine",
+                                  "message": f"Unknown engine '{args.engine}'."}}, ensure_ascii=False))
+            return EXIT_INVALID_ARGS
+        if args.json_output:
+            print(json.dumps({"ok": True, "issues": issues}, ensure_ascii=False))
 
     elif cmd == "organize":
         # No args = dry-run preview; --all = execute all
@@ -6204,6 +6775,35 @@ def main() -> int:
                                       auto_confirm=getattr(args, "auto_confirm", False))
         return op_sources_list(config, json_output=getattr(args, "json_output", False))
 
+    elif cmd == "security":
+        if args.security_command != "scrub-secrets":
+            print("Usage: aim security scrub-secrets [--root ROOT_ID] [--dry-run|--apply] [--json]",
+                  file=sys.stderr)
+            return EXIT_INVALID_ARGS
+        try:
+            result = op_scrub_hfd_secrets(
+                config, root_id=args.root, dry_run=args.dry_run or not args.apply
+            )
+        except ValueError as ex:
+            if args.json_output:
+                print(json.dumps({"ok": False, "error": {
+                    "code": "unknown_root", "message": str(ex)
+                }}, ensure_ascii=False))
+            else:
+                print(f"Error: {ex}", file=sys.stderr)
+            return EXIT_INVALID_ARGS
+        if args.json_output:
+            print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+        else:
+            action = "Would change" if result["dry_run"] else "Changed"
+            print(f"{action} {result['files_changed']} of {result['files_scanned']} hfd metadata file(s); "
+                  f"redacted {result['secret_values_redacted']} credential value(s).")
+            if result["unreadable_files"]:
+                print(f"Could not inspect {result['unreadable_files']} file(s); left unchanged.")
+            if result["unavailable_roots"]:
+                print("Unavailable roots: " + ", ".join(result["unavailable_roots"]))
+        return EXIT_OK
+
     elif cmd == "backup":
         return op_backup(config, registry, args.dest, verify=args.verify,
                          json_output=args.json_output)
@@ -6216,6 +6816,17 @@ def main() -> int:
     elif cmd == "config":
         if args.config_command == "show":
             print(json.dumps(config, indent=2, ensure_ascii=False))
+        elif args.config_command == "validate":
+            issues = _validate_config(config, registry)
+            if args.json_output:
+                print(json.dumps({"ok": not issues, "issues": issues}, ensure_ascii=False))
+            elif issues:
+                print(f"Configuration has {len(issues)} issue(s):")
+                for issue in issues:
+                    print(f"  {issue}")
+            else:
+                print("Configuration is valid.")
+            return EXIT_OK if not issues else EXIT_FAILED
         else:
             print(json.dumps(config, indent=2, ensure_ascii=False))
 
