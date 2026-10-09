@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import aim
 
 
@@ -52,6 +53,32 @@ class AdapterBasePathTests(unittest.TestCase):
         root = aim.StorageRoot(id="primary", path="/home/u/AI")
         ad = aim.OMLXAdapter(cfg, root)
         self.assertEqual(ad.base_path, Path("/home/u/AI/omlx"))
+
+    def test_hf_native_scan_records_resolved_commit(self):
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "hub"
+            repo = cache / "models--org--repo"
+            (repo / "refs").mkdir(parents=True)
+            (repo / "snapshots" / "immutable-commit").mkdir(parents=True)
+            (repo / "refs" / "main").write_text("immutable-commit\n", encoding="utf-8")
+            (repo / "snapshots" / "immutable-commit" / "model.safetensors").write_bytes(b"weights")
+            adapter = aim.HuggingFaceAdapter(self._cfg(str(cache)),
+                                             aim.StorageRoot(id="primary", path=tmp))
+            scanned = adapter.scan()
+            self.assertEqual(scanned[0].source["requested_revision"], "main")
+            self.assertEqual(scanned[0].source["resolved_revision"], "immutable-commit")
+
+    def test_modelscope_native_scan_records_requested_revision(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "models" / "org" / "repo"
+            repo.mkdir(parents=True)
+            (repo / "model.bin").write_bytes(b"weights")
+            (repo / ".mv").write_text("Revision:release-v2,CreatedAt:123", encoding="utf-8")
+            cfg = aim.default_config()
+            cfg["sources"]["modelscope"] = {"cache_path": tmp}
+            adapter = aim.ModelScopeAdapter(cfg, aim.StorageRoot(id="primary", path=tmp))
+            scanned = adapter.scan()
+            self.assertEqual(scanned[0].source["requested_revision"], "release-v2")
 
 
 class ScanAutoAlignTests(unittest.TestCase):

@@ -49,6 +49,16 @@ class HFReadNativeTests(unittest.TestCase):
         names = sorted(f["name"] for f in info["files"])
         self.assertEqual(names, ["config.json", "model.safetensors"])  # NOT hash-prefixed
 
+    def test_read_native_skips_nested_hf_cache_metadata(self):
+        repo_dir = make_hf_cache(self.home)
+        snap = repo_dir / "snapshots" / "abc123"
+        _write(snap / "models--Nested--Cache" / "refs" / "main", "nested")
+        _write(snap / ".locks" / "models--Nested--Cache" / "blob.lock", b"")
+        _write(snap / "CACHEDIR.TAG", b"cache metadata")
+        info = aim._hf_read_native(repo_dir)
+        self.assertEqual(sorted(f["name"] for f in info["files"]),
+                         ["config.json", "model.safetensors"])
+
 
 class IngestToStoreTests(unittest.TestCase):
     def setUp(self):

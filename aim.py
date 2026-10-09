@@ -43,12 +43,16 @@ EXIT_AUTH_FAILED = 5
 
 CATEGORIES = [
     "llm/chat", "llm/code", "llm/embedding", "llm/vision",
-    "image-gen/checkpoint", "image-gen/lora", "image-gen/vae",
+    "image-gen/checkpoint", "image-gen/lora", "image/lora", "image-gen/vae",
     "image-gen/controlnet", "image-gen/text-encoder", "image-gen/unet",
     "image-gen/upscaler",
-    "tts/model", "tts/vocoder", "tts/voice",
+    "tts/model", "tts/vocoder", "tts/voice", "tts/codec", "tts/text-normalizer",
     "asr/model",
     "audio/codec", "audio/vad", "audio/punctuation", "audio/speaker", "audio/emotion",
+    "audio/diarization", "audio/enhancement", "audio/generation", "audio/multimodal",
+    "audio/music-analysis", "audio/quality", "audio/realtime", "audio/separation",
+    "audio/turn-detection",
+    "nli/seq2seq", "translation/model", "video",
 ]
 
 
@@ -121,6 +125,7 @@ _CATEGORY_SOURCE_RANK = {
     "manual": 100, "pipeline_tag": 90, "ms_task": 90, "config_arch": 70,
     "file_sig": 50, "repo_keyword": 30, "default": 0, "": 0,
 }
+_CATEGORY_EQUIVALENTS = {("image/lora", "image-gen/lora")}
 
 
 def _read_json(path: Path) -> dict:
@@ -178,6 +183,16 @@ def _readme_frontmatter(meta_dir: Path) -> dict:
 def _category_from_pipeline_tag(meta_dir: Path) -> Optional[str]:
     fm = _readme_frontmatter(meta_dir)
     pt = fm.get("pipeline_tag")
+    tags = set(fm.get("tags", []))
+    if tags.intersection({"lora", "diffusion-lora", "template:diffusion-lora"}):
+        return "image-gen/lora"
+    if pt == "any-to-any" and tags.intersection(
+            {"audio-to-text", "audio-to-audio", "audio-text-to-text"}):
+        return "audio/multimodal"
+    if pt == "audio-to-audio" and tags.intersection({"voice isolation", "source separation"}):
+        return "audio/separation"
+    if pt == "text-to-audio" and tags.intersection({"sound-effects", "sound effect generation"}):
+        return "audio/generation"
     if pt and pt in _PIPELINE_TAG_CATEGORY:
         return _PIPELINE_TAG_CATEGORY[pt]
     for t in fm.get("tags", []):
@@ -203,8 +218,14 @@ def _category_from_config_arch(meta_dir: Path) -> Optional[str]:
     mt = str(cfg.get("model_type", "")).strip().lower()
     if mt in _MODEL_TYPE_CATEGORY:
         return _MODEL_TYPE_CATEGORY[mt]
+    if mt in {"moss_transcribe_diarize", "voxtral"}:
+        return "asr/model"
+    if mt == "moss_music":
+        return "audio/music-analysis"
     archs = [a for a in (cfg.get("architectures") or []) if isinstance(a, str)]
     al = " ".join(archs).lower()
+    if "mimoaudiomodel" in al:
+        return "audio/multimodal"
     if "fortexttospeech" in al:
         return "tts/model"
     if "forctc" in al:
@@ -265,6 +286,9 @@ def classify_model(repo_id: str, model_dir=None, source_type: str = "") -> tuple
         d = Path(model_dir)
         if d.is_dir():
             meta = _metadata_dir(d)
+            category = _category_from_file_signatures(d, meta)
+            if category in {"image-gen/lora", "image-gen/checkpoint"}:
+                return category, "file_sig"
             for reader, src in (
                 (_category_from_pipeline_tag, "pipeline_tag"),
                 (_category_from_ms_task, "ms_task"),
@@ -273,9 +297,8 @@ def classify_model(repo_id: str, model_dir=None, source_type: str = "") -> tuple
                 cat = reader(meta)
                 if cat:
                     return cat, src
-            cat = _category_from_file_signatures(d, meta)
-            if cat:
-                return cat, "file_sig"
+            if category:
+                return category, "file_sig"
     cat = _keyword_category(repo_id)
     if cat:
         return cat, "repo_keyword"
@@ -332,8 +355,11 @@ class ModelSource:
 class ModelEntry:
     id: str
     name: str = ""
+    description: str = ""
     source: dict = field(default_factory=dict)
     artifact_manifest: list[dict] = field(default_factory=list)
+    artifact_manifest_state: str = ""
+    artifact_manifest_recorded_at: str = ""
     format: str = ""
     size_bytes: int = 0
     category: str = ""
@@ -896,6 +922,16 @@ class HuggingFaceAdapter(EngineAdapter):
             category, category_source = classify_model(
                 repo_id, model_dir=repo_dir, source_type="huggingface")
 
+            source = {"type": "huggingface", "repo_id": repo_id}
+            refs_main = repo_dir / "refs" / "main"
+            try:
+                resolved_revision = refs_main.read_text(encoding="utf-8").strip()
+                if resolved_revision and (repo_dir / "snapshots" / resolved_revision).is_dir():
+                    source["requested_revision"] = "main"
+                    source["resolved_revision"] = resolved_revision
+            except OSError:
+                pass
+
             mid = self._make_id(f"hf-{org}-{repo}")
             results.append(ScannedModel(
                 id=mid,
@@ -907,7 +943,7 @@ class HuggingFaceAdapter(EngineAdapter):
                 category=category,
                 category_source=category_source,
                 tags=["huggingface", org],
-                source={"type": "huggingface", "repo_id": repo_id},
+                source=source,
                 native_cas=True,
                 is_directory=True,
             ))
@@ -1377,13 +1413,24 @@ class ModelScopeAdapter(EngineAdapter):
                             fmt = fmt or f.suffix[1:]
                     category, category_source = classify_model(
                         repo_id, model_dir=repo_dir, source_type="modelscope")
+                    source = {"type": "modelscope", "repo_id": repo_id}
+                    version_file = repo_dir / ".mv"
+                    try:
+                        version_text = version_file.read_text(encoding="utf-8", errors="ignore")
+                        revision_match = re.search(r"(?:^|,)Revision:([^,]+)", version_text)
+                        if revision_match:
+                            source["requested_revision"] = revision_match.group(1).strip()
+                            if re.fullmatch(r"[0-9a-fA-F]{40,64}", source["requested_revision"]):
+                                source["resolved_revision"] = source["requested_revision"].lower()
+                    except OSError:
+                        pass
                     results.append(ScannedModel(
                         id=self._make_id(f"ms-{org_dir.name}-{repo_name}"),
                         name=repo_id, path=str(repo_dir), engine=self.name, format=fmt,
                         size_bytes=self._dir_size(repo_dir),
                         category=category, category_source=category_source,
                         tags=["modelscope", org_dir.name],
-                        source={"type": "modelscope", "repo_id": repo_id},
+                        source=source,
                         native_cas=True, is_directory=True))
         return results
 
@@ -1521,6 +1568,8 @@ def op_scan(config: dict, registry: Registry, engine_filter: str = "") -> list[S
                 # update size if different
                 if s.size_bytes and s.size_bytes != existing.size_bytes:
                     existing.size_bytes = s.size_bytes
+                if s.source.get("resolved_revision") or s.source.get("requested_revision"):
+                    existing.source.update(s.source)
                 # track engine association
                 if s.engine and s.engine not in existing.engines:
                     existing.engines.append(s.engine)
@@ -1566,7 +1615,6 @@ def op_recategorize(config: dict, registry: Registry, model_id: str = "",
     Fixes existing entries without a delete+rescan. A model is updated when the freshly-read signal
     is at least as authoritative as the one recorded (or with --force). Without --all a model_id is
     required."""
-    root = get_primary_root(config)
     targets = list(registry.models) if all_models else [registry.find(model_id)]
     if not all_models and targets[0] is None:
         print(f"Model '{model_id}' not found.", file=sys.stderr)
@@ -1578,8 +1626,10 @@ def op_recategorize(config: dict, registry: Registry, model_id: str = "",
         if m is None:
             continue
         repo_id = m.source.get("repo_id") or m.name or m.id
-        cpath = m.canonical.get("path", "")
-        model_dir = (Path(root.path) / cpath) if cpath else None
+        try:
+            model_dir = _canonical_abs(config, m)
+        except ValueError:
+            model_dir = None
         new_cat, new_src = classify_model(repo_id, model_dir=model_dir,
                                           source_type=m.source.get("type", ""))
         if new_cat == m.category and new_src == m.category_source:
@@ -2714,6 +2764,76 @@ def _fetch_remote_total_size(source: dict, proxy: str = "") -> int:
     return 0
 
 
+def _fetch_hf_revision_manifest(repo_id: str, revision: str = "main",
+                                proxy: str = "") -> dict:
+    """Best-effort Hugging Face metadata lookup; never expose auth errors or tokens."""
+    import urllib.parse
+    import urllib.request
+
+    url = ("https://huggingface.co/api/models/"
+           f"{urllib.parse.quote(repo_id, safe='/')}"
+           f"/revision/{urllib.parse.quote(revision, safe='')}?blobs=true")
+    headers = {"User-Agent": f"aim/{VERSION}"}
+    token = os.environ.get("HF_TOKEN", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}) if proxy
+            else urllib.request.ProxyHandler()
+        )
+        request = urllib.request.Request(url, headers=headers)
+        with opener.open(request, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        files = {}
+        for item in payload.get("siblings", []) or []:
+            filename = item.get("rfilename")
+            lfs = item.get("lfs") or {}
+            oid = lfs.get("sha256", lfs.get("oid", ""))
+            if oid.startswith("sha256:"):
+                oid = oid.split(":", 1)[1]
+            if filename and re.fullmatch(r"[0-9a-fA-F]{64}", oid):
+                files[filename] = {"sha256": oid.lower(),
+                                   "size_bytes": lfs.get("size")}
+        return {"resolved_revision": payload.get("sha", ""), "files": files}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"resolved_revision": "", "files": {}}
+
+
+def _fetch_modelscope_revision_manifest(repo_id: str, revision: str = "master",
+                                        proxy: str = "") -> dict:
+    """Best-effort ModelScope file metadata lookup; failure never blocks download."""
+    import urllib.parse
+    import urllib.request
+
+    query = urllib.parse.urlencode({"Revision": revision, "Recursive": "true"})
+    url = (f"https://modelscope.cn/api/v1/models/"
+           f"{urllib.parse.quote(repo_id, safe='/')}/repo/files?{query}")
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}) if proxy
+            else urllib.request.ProxyHandler()
+        )
+        with opener.open(url, timeout=8) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        data = payload.get("Data", {}) or {}
+        files = {}
+        for item in data.get("Files", []) or []:
+            filename = item.get("Path")
+            if not filename:
+                continue
+            entry = {"size_bytes": item.get("Size")}
+            if item.get("Revision"):
+                entry["file_revision"] = item["Revision"]
+            digest = item.get("Sha256", "")
+            if re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                entry["sha256"] = digest.lower()
+            files[filename] = entry
+        return {"resolved_revision": "", "files": files}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"resolved_revision": "", "files": {}}
+
+
 def _multifile_filter(progress: dict, is_multi_file: bool) -> Optional[dict]:
     """Decide whether a progress tick should drive the job's aggregate progress.
 
@@ -3131,8 +3251,8 @@ def op_download(config: dict, registry: Registry, source_str: str,
             print(f"Error: {msg}")
             print("Supported: hf:org/repo, ollama:model:tag, url:https://..., ms:org/repo")
         return EXIT_INVALID_ARGS
-    if options.revision and source.get("type") != "huggingface":
-        message = "--revision is currently supported only for Hugging Face downloads."
+    if options.revision and source.get("type") not in {"huggingface", "modelscope"}:
+        message = "--revision is currently supported only for Hugging Face and ModelScope downloads."
         if json_output:
             print(json.dumps({"ok": False, "error": {"code": "UNSUPPORTED_REVISION",
                               "message": message}}, ensure_ascii=False))
@@ -3184,6 +3304,23 @@ def op_download(config: dict, registry: Registry, source_str: str,
         }
         _emit_download_summary(json_output, summary)
         return EXIT_OK
+
+    remote_manifest = {}
+    if source.get("type") in {"huggingface", "modelscope"}:
+        source_type = source["type"]
+        default_revision = "main" if source_type == "huggingface" else "master"
+        requested_revision = options.revision or default_revision
+        fetch_metadata = (_fetch_hf_revision_manifest if source_type == "huggingface"
+                          else _fetch_modelscope_revision_manifest)
+        metadata = fetch_metadata(source["repo_id"], requested_revision, proxy=options.proxy)
+        remote_manifest = metadata.get("files", {})
+        resolved_revision = metadata.get("resolved_revision", "")
+        if not resolved_revision and re.fullmatch(r"[0-9a-fA-F]{40,64}", requested_revision):
+            resolved_revision = requested_revision.lower()
+        source["requested_revision"] = requested_revision
+        if resolved_revision:
+            source["resolved_revision"] = resolved_revision
+            options.revision = resolved_revision
 
     job_id = f"dl-{int(time.time() * 1000)}-{os.getpid()}"
     job_state = {
@@ -3518,11 +3655,17 @@ def op_download(config: dict, registry: Registry, source_str: str,
     entry = ModelEntry(
         id=model_id,
         name=name or model_id,
-        source={**source, **({"requested_revision": options.revision} if options.revision else {})},
+        source=source,
         artifact_manifest=([
-            {"path": str(f.relative_to(dest)), "size_bytes": f.stat().st_size}
+            {"path": str(f.relative_to(dest)), "size_bytes": f.stat().st_size,
+             **({key: remote_manifest[str(f.relative_to(dest))][key]
+                 for key in ("sha256", "file_revision")
+                 if remote_manifest[str(f.relative_to(dest))].get(key)}
+                if str(f.relative_to(dest)) in remote_manifest else {})}
             for f in sorted(dest.rglob("*")) if f.is_file() and not f.is_symlink()
         ] if storage_mode == "canonical_store" and dest.is_dir() else []),
+        artifact_manifest_state=("download_completed" if storage_mode == "canonical_store" else ""),
+        artifact_manifest_recorded_at=_now_iso() if storage_mode == "canonical_store" else "",
         format=fmt,
         size_bytes=total_size,
         category=final_category,
@@ -3681,7 +3824,7 @@ def _download_hf(repo_id: str, dest: Path, config: dict, options: DownloadOption
     hfd_path = Path(config.get("roots", [{}])[0].get("path", "")) / "hfd.sh"
     backend_name = "hf"
 
-    use_hfd = not options.revision and tool == "hfd" and hfd_path.exists()
+    use_hfd = tool == "hfd" and hfd_path.exists()
     if use_hfd and not shutil.which("aria2c"):
         # hfd.sh hard-requires aria2c. Try a best-effort auto-install; if it can't be installed
         # (no package manager / no sudo) fall through to the `hf` CLI (no aria2c needed) so the
@@ -3690,6 +3833,8 @@ def _download_hf(repo_id: str, dest: Path, config: dict, options: DownloadOption
         use_hfd = bool(shutil.which("aria2c"))
     if use_hfd:
         cmd = ["bash", str(hfd_path), repo_id, "--local-dir", str(dest)]
+        if options.revision:
+            cmd.extend(["--revision", options.revision])
         backend_name = "hfd"
     elif shutil.which("hf"):
         cmd = ["hf", "download", repo_id, "--local-dir", str(dest)]
@@ -3844,6 +3989,8 @@ def _download_url(url: str, dest: Path, options: DownloadOptions, job_state: dic
 
 def _download_modelscope(repo_id: str, dest: Path, options: DownloadOptions, job_state: dict, on_progress: Optional[Any] = None) -> DownloadResult:
     cmd = ["modelscope", "download", "--model", repo_id, "--local_dir", str(dest)]
+    if options.revision:
+        cmd.extend(["--revision", options.revision])
     # NOTE: the modelscope CLI has no --timeout flag; passing one aborts the whole
     # download with "unrecognized arguments". options.timeout is therefore not
     # forwarded here. Tuning (e.g. --max-workers) can be supplied via --backend-arg.
@@ -4135,13 +4282,30 @@ def op_migrate(config: dict, registry: Registry, model_id: str, to_root_id: str)
         print(f"Error: Source root not found.")
         return False
 
-    src_path = Path(src_root.path) / entry.canonical.get("path", "")
-    rel_store_path = str(Path(STORE_DIR) / entry.id)
+    canonical_path = Path(entry.canonical.get("path", ""))
+    src_path = canonical_path if canonical_path.is_absolute() else Path(src_root.path) / canonical_path
+    rel_store_path = str(Path(STORE_DIR) / (entry.category or "uncategorized") / entry.id)
     dst_path = Path(dst_root.path) / rel_store_path
 
     if not src_path.exists():
         print(f"Error: Source path does not exist: {src_path}")
         return False
+    if dst_path.exists() or dst_path.is_symlink():
+        print(f"Error: Destination already exists: {dst_path}")
+        return False
+
+    try:
+        src_path.resolve().relative_to(Path(src_root.path).resolve())
+        external_source = False
+    except ValueError:
+        external_source = True
+    backup_path = None
+    if external_source:
+        backup_path = src_path.with_name(
+            f".{src_path.name}.aim-migrate-backup-{int(time.time() * 1000)}")
+        if backup_path.exists() or backup_path.is_symlink():
+            print(f"Error: Migration backup path already exists: {backup_path}")
+            return False
 
     # Copy to destination
     print(f"Migrating {model_id}: {src_root.id} → {dst_root.id}")
@@ -4186,8 +4350,25 @@ def op_migrate(config: dict, registry: Registry, model_id: str, to_root_id: str)
         else:
             print(f"  ⚠ external {e.get('link_type')} dep not auto-fixed: {extp} ({e.get('consumer','?')})")
 
-    # Remove source
-    if src_path.is_dir():
+    # Keep an external consumer path usable as a symlink into the managed store.
+    if external_source:
+        shutil.move(str(src_path), str(backup_path))
+        try:
+            os.symlink(dst_path, src_path, target_is_directory=backup_path.is_dir())
+        except OSError:
+            shutil.move(str(backup_path), str(src_path))
+            raise
+        try:
+            if backup_path.is_symlink() or backup_path.is_file():
+                backup_path.unlink()
+            elif backup_path.is_dir():
+                shutil.rmtree(backup_path)
+        except OSError as exc:
+            print(f"Warning: migrated data remains in {backup_path}: {exc}")
+        if not any(Path(e.get("path", "")) == src_path for e in entry.external_links):
+            entry.external_links.append({"path": str(src_path), "consumer": "canonical-source",
+                                         "link_type": "symlink"})
+    elif src_path.is_dir():
         shutil.rmtree(src_path)
     else:
         src_path.unlink()
@@ -4608,7 +4789,7 @@ def _verify_native_model(model: ModelEntry, canonical: Path) -> list[dict]:
             if path.is_symlink() and not path.exists():
                 issues.append({"model": model.id, "type": "broken_snapshot_file", "path": str(path)})
             elif path.is_file() and path.suffix.lower() in {
-                ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt"
+                ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt", ".npz", ".zip"
             }:
                 try:
                     if path.stat().st_size > 0:
@@ -4624,7 +4805,8 @@ def _verify_native_model(model: ModelEntry, canonical: Path) -> list[dict]:
         metadata = {"configuration.json", "config.json", "model_index.json"}
         if not any(path.name.lower() in metadata for path in files):
             issues.append({"model": model.id, "type": "missing_metadata", "path": str(canonical)})
-        weight_suffixes = {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt"}
+        # ModelScope also hosts finite-state text-normalization assets (for example WeText).
+        weight_suffixes = {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".onnx", ".ckpt", ".npz", ".fst"}
         if not any(path.suffix.lower() in weight_suffixes and path.stat().st_size > 0
                    for path in files):
             issues.append({"model": model.id, "type": "missing_weight", "path": str(canonical)})
@@ -4715,8 +4897,9 @@ def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: boo
                            "message": str(exc), "path": model.canonical.get("path", "")})
             continue
         if files:
-            if not model.artifact_manifest and not model.native_cas:
-                issues.append({"model": model.id, "type": "artifact_manifest_missing"})
+            if not model.artifact_manifest and not model.native_cas and canonical_asset.exists():
+                issues.append({"model": model.id, "type": "artifact_manifest_missing",
+                               "severity": "warning"})
             try:
                 canonical_for_manifest = canonical_asset.resolve()
             except OSError:
@@ -4737,6 +4920,21 @@ def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: boo
                     issues.append({"model": model.id, "type": "artifact_size_mismatch",
                                    "path": str(artifact), "expected_bytes": item.get("size_bytes"),
                                    "actual_bytes": artifact.stat().st_size})
+                elif item.get("sha256"):
+                    digest = hashlib.sha256()
+                    try:
+                        with artifact.open("rb") as stream:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                    except OSError:
+                        issues.append({"model": model.id, "type": "artifact_unreadable",
+                                       "path": str(artifact)})
+                        continue
+                    actual_hash = digest.hexdigest()
+                    if actual_hash.lower() != str(item["sha256"]).lower():
+                        issues.append({"model": model.id, "type": "artifact_hash_mismatch",
+                                       "path": str(artifact), "expected_sha256": item["sha256"],
+                                       "actual_sha256": actual_hash})
         if metadata:
             try:
                 model_path = _canonical_abs(config, model)
@@ -4746,12 +4944,13 @@ def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: boo
             category, category_source = classify_model(
                 repo_id, model_dir=model_path, source_type=model.source.get("type", ""))
             if (category and category != model.category
+                    and (model.category, category) not in _CATEGORY_EQUIVALENTS
                     and model.category_source != "manual"
                     and _CATEGORY_SOURCE_RANK.get(category_source, 0)
                     > _CATEGORY_SOURCE_RANK.get(model.category_source, 0)):
                 issues.append({"model": model.id, "type": "category_drift",
                                "registered": model.category, "detected": category,
-                               "category_source": category_source})
+                               "category_source": category_source, "severity": "warning"})
         if is_offloaded(model):
             root_id = model.offload.get("root") or model.canonical.get("root", "")
             archive_root = get_root_by_id(config, root_id)
@@ -4871,13 +5070,19 @@ def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: boo
             if not (cache_path.exists() or cache_path.is_symlink()):
                 issues.append({"model": m.id, "error": "shim_missing", "path": str(cache_path)})
 
-    if not issues:
+    errors = [issue for issue in issues if issue.get("severity") != "warning"]
+    warnings = [issue for issue in issues if issue.get("severity") == "warning"]
+    if not errors:
         print("All links verified OK.")
-        return []
+        if warnings:
+            print(f"Warnings: {len(warnings)} non-blocking finding(s).")
+        return issues
 
-    print(f"Found {len(issues)} issue(s):")
-    for issue in issues:
+    print(f"Found {len(errors)} issue(s):")
+    for issue in errors:
         print(f"  [{issue['model']}] {issue.get('type', issue.get('error', 'unknown'))}: {issue.get('target', issue.get('path', ''))}")
+    if warnings:
+        print(f"Warnings: {len(warnings)} non-blocking finding(s).")
 
     if fix:
         print("\nAttempting fixes...")
@@ -4909,6 +5114,55 @@ def op_verify(config: dict, registry: Registry, fix: bool = False, metadata: boo
                         print(f"  Could not rebuild shim for {model_id}: {ex}")
 
     return issues
+
+
+def op_record_artifact_manifests(config: dict, registry: Registry) -> dict:
+    """Record a labeled on-disk baseline for legacy managed models, without claiming completeness."""
+    recorded, skipped = [], []
+    for model in registry.models:
+        if model.artifact_manifest:
+            skipped.append({"model": model.id, "reason": "manifest_already_exists"})
+            continue
+        if model.native_cas:
+            skipped.append({"model": model.id, "reason": "native_cas_uses_engine_verification"})
+            continue
+        try:
+            canonical = _canonical_abs(config, model)
+        except ValueError as exc:
+            skipped.append({"model": model.id, "reason": "invalid_canonical_path", "message": str(exc)})
+            continue
+        if not canonical.is_dir():
+            skipped.append({"model": model.id, "reason": "canonical_directory_unavailable"})
+            continue
+        files = []
+        incomplete = False
+        for directory, dirnames, filenames in os.walk(canonical, followlinks=False):
+            dirnames[:] = [name for name in dirnames if name not in {".git", ".cache", ".hfd"}]
+            for filename in filenames:
+                path = Path(directory) / filename
+                if filename.endswith(".incomplete"):
+                    incomplete = True
+                if path.is_symlink():
+                    continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    incomplete = True
+                    continue
+                files.append({"path": str(path.relative_to(canonical)), "size_bytes": size})
+        if incomplete or not files:
+            skipped.append({"model": model.id,
+                            "reason": "partial_or_unreadable" if incomplete else "no_regular_files"})
+            continue
+        model.artifact_manifest = files
+        model.artifact_manifest_state = "observed_baseline_unverified"
+        model.artifact_manifest_recorded_at = _now_iso()
+        recorded.append({"model": model.id, "file_count": len(files),
+                         "state": model.artifact_manifest_state})
+    if recorded:
+        registry.save()
+    return {"recorded": recorded, "skipped": skipped,
+            "warning": "Observed file inventory only; it does not prove remote completeness or integrity."}
 
 
 def op_orphans(config: dict, registry: Registry, engine_filter: str = "",
@@ -5315,9 +5569,13 @@ def _hf_read_native(repo_dir: Path) -> dict:
     files = []
     if commit and snap.is_dir():
         for f in sorted(snap.rglob("*")):
+            relative = f.relative_to(snap)
+            if relative.parts[0] in {".locks", "CACHEDIR.TAG"} or any(
+                    part.startswith("models--") for part in relative.parts):
+                continue
             real = f.resolve()
             if real.is_file():
-                files.append({"name": str(f.relative_to(snap)), "real_path": str(real),
+                files.append({"name": str(relative), "real_path": str(real),
                               "size": real.stat().st_size})
     return {"repo_id": repo_id, "commit": commit, "files": files}
 
@@ -6022,6 +6280,8 @@ def display_model_list(models: list[ModelEntry], show_provisions: bool = False) 
 def display_model_info(model: ModelEntry, show_provisions: bool = False) -> None:
     print(f"ID:         {model.id}")
     print(f"Name:       {model.name}")
+    if model.description:
+        print(f"Description: {model.description}")
     print(f"Category:   {model.category}")
     print(f"Category source: {model.category_source or 'unknown'}")
     print(f"Format:     {model.format}")
@@ -6338,6 +6598,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fix", action="store_true", help="Attempt to fix issues")
     p.add_argument("--metadata", action="store_true", help="Also report category metadata drift")
     p.add_argument("--files", action="store_true", help="Verify recorded artifact file manifest")
+    p.add_argument("--record-manifest", action="store_true",
+                   help="Record observed file lists for legacy models without a manifest")
     p.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
 
     # orphans
@@ -6725,21 +6987,24 @@ def main() -> int:
         op_dedup(config, registry, scan_only=not args.dedup_apply)
 
     elif cmd == "verify":
+        baseline = None
+        if args.record_manifest:
+            baseline = op_record_artifact_manifests(config, registry)
         if getattr(args, "json_output", False):
             verify_output = io.StringIO()
             with contextlib.redirect_stdout(verify_output):
                 issues = op_verify(config, registry, fix=args.fix, metadata=args.metadata, files=args.files)
-            print(json.dumps({"ok": not issues, "issues": issues,
+            error_issues = [i for i in issues if i.get("severity") != "warning"]
+            print(json.dumps({"ok": not error_issues, "issues": issues, "manifest_baseline": baseline,
+                              "warnings": [i for i in issues if i.get("severity") == "warning"],
+                              "errors": [i for i in issues if i.get("severity") != "warning"],
                               "diagnostics": verify_output.getvalue().splitlines()}, ensure_ascii=False))
         else:
             issues = op_verify(config, registry, fix=args.fix, metadata=args.metadata, files=args.files)
-        if not args.json_output and issues:
-            print(f"Found {len(issues)} issue(s):")
-            for issue in issues:
-                print(f"  {issue}")
-        elif not args.json_output and not issues:
-            print("All checks passed.")
-        return EXIT_OK if not issues else EXIT_FAILED
+            if baseline:
+                print(f"Recorded observed baselines for {len(baseline['recorded'])} model(s); "
+                      "this does not prove remote completeness or integrity.")
+        return EXIT_OK if not any(i.get("severity") != "warning" for i in issues) else EXIT_FAILED
 
     elif cmd == "orphans":
         issues = op_orphans(config, registry, engine_filter=args.engine,

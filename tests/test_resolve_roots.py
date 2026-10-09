@@ -154,6 +154,23 @@ class ResolveRootsTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "model_not_found")
 
+    def test_info_exposes_persisted_model_description(self):
+        description = "Instruction-tuned multimodal Gemma 4 E4B model in 4-bit MLX format."
+        model = aim.ModelEntry(id="gemma", name="Gemma 4 E4B", description=description)
+        (self.home / "registry.json").write_text(
+            json.dumps({"version": 1, "models": [model.to_dict()]}), encoding="utf-8"
+        )
+        with patch.object(sys, "argv", ["aim", "info", "gemma", "--json"]), \
+             patch.object(aim, "AIM_HOME", self.home), contextlib.redirect_stdout(io.StringIO()) as captured:
+            code = aim.main()
+        self.assertEqual(code, aim.EXIT_OK)
+        self.assertEqual(json.loads(captured.getvalue())["description"], description)
+
+        rendered = io.StringIO()
+        with contextlib.redirect_stdout(rendered):
+            aim.display_model_info(model)
+        self.assertIn(f"Description: {description}", rendered.getvalue())
+
     def test_resolve_reports_ambiguous_source(self):
         entries = [aim.ModelEntry(
             id=model_id, name=model_id,

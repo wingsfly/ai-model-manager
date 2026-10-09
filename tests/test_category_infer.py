@@ -6,9 +6,11 @@ guessing from the repo id. Each decision records which signal decided it. Regres
 FunASR VAD (``iic/speech_fsmn_vad...``) must land in ``audio/vad``, never the ``llm/chat`` default.
 """
 import inspect
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import aim
@@ -21,6 +23,17 @@ def _mk(d, files):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(content) if isinstance(content, dict) else content,
                      encoding="utf-8")
+
+
+class TestCategoryTaxonomy(unittest.TestCase):
+    def test_supported_categories_cover_existing_store_layout(self):
+        self.assertTrue({
+            "audio/diarization", "audio/enhancement", "audio/generation",
+            "audio/multimodal", "audio/music-analysis", "audio/quality",
+            "audio/realtime", "audio/separation", "audio/speaker",
+            "audio/turn-detection", "nli/seq2seq", "translation/model",
+            "image/lora", "tts/codec", "tts/text-normalizer", "video",
+        }.issubset(set(aim.CATEGORIES)))
 
 
 class TestKeywordFallback(unittest.TestCase):
@@ -109,6 +122,64 @@ class TestMetadataCascade(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             _mk(d, {"model_index.json": {"_class_name": "StableDiffusionPipeline"}})
             self.assertEqual(aim.classify_model("o/sd", model_dir=d), ("image-gen/checkpoint", "file_sig"))
+
+    def test_lora_file_signature_wins_over_image_pipeline_tag(self):
+        with tempfile.TemporaryDirectory() as d:
+            _mk(d, {"README.md": "---\npipeline_tag: text-to-image\n---\n",
+                    "adapter_config.json": {"r": 16}})
+            self.assertEqual(aim.classify_model("org/lora", model_dir=d),
+                             ("image-gen/lora", "file_sig"))
+
+    def test_specific_audio_tags_are_not_collapsed_to_generic_tasks(self):
+        cases = [
+            ({"pipeline_tag": "audio-to-audio", "tags": ["voice isolation"]},
+             "audio/separation"),
+            ({"pipeline_tag": "text-to-audio", "tags": ["sound-effects"]},
+             "audio/generation"),
+            ({"pipeline_tag": "any-to-any", "tags": ["audio-to-text", "text-to-audio"]},
+             "audio/multimodal"),
+        ]
+        for frontmatter, expected in cases:
+            with tempfile.TemporaryDirectory() as d:
+                lines = ["---"]
+                lines.extend(f"{k}: {v}" for k, v in frontmatter.items() if k == "pipeline_tag")
+                lines.append("tags: [" + ", ".join(frontmatter["tags"]) + "]")
+                lines.append("---\n")
+                _mk(d, {"README.md": "\n".join(lines)})
+                self.assertEqual(aim.classify_model("org/audio-model", model_dir=d)[0], expected)
+
+    def test_audio_model_architectures_keep_audio_categories(self):
+        cases = {
+            "voxtral": "asr/model",
+            "moss_transcribe_diarize": "asr/model",
+            "moss_music": "audio/music-analysis",
+        }
+        for model_type, expected in cases.items():
+            with tempfile.TemporaryDirectory() as d:
+                _mk(d, {"config.json": {"model_type": model_type, "audio_config": {}}})
+                self.assertEqual(aim.classify_model("org/audio-model", model_dir=d)[0], expected)
+
+    def test_recategorize_reads_model_from_its_registered_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            primary, backup = Path(d) / "primary", Path(d) / "backup"
+            model_dir = backup / "store" / "vision-model"
+            _mk(model_dir, {"README.md": "---\npipeline_tag: image-text-to-text\n---\n"})
+            config = {"roots": [
+                {"id": "primary", "path": str(primary), "priority": 1},
+                {"id": "backup", "path": str(backup), "priority": 2},
+            ]}
+            model = aim.ModelEntry(
+                id="vision-model", name="org/vision-model", category="llm/chat",
+                category_source="default", canonical={"root": "backup", "path": "store/vision-model"})
+            registry = aim.Registry()
+            registry.models = [model]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = aim.op_recategorize(config, registry, model_id=model.id,
+                                             dry_run=True, json_output=True)
+            self.assertEqual(result, aim.EXIT_OK)
+            self.assertIn('"to": "llm/vision"', output.getvalue())
+            self.assertEqual(model.category, "llm/chat")
 
     def test_fallback_keyword_then_default(self):
         with tempfile.TemporaryDirectory() as d:  # empty dir, asr keyword in repo id

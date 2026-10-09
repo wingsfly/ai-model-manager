@@ -11,6 +11,7 @@ Unified CLI for managing AI models across multiple inference engines.
 
 ## Docs
 
+- Project and local operations context: `docs/operations-context.md`
 - Download PRD: `docs/download-prd.md`
 - Download implementation plan: `docs/download-implementation-plan.md`
 - Download JSON contract: `docs/download-json-contract.md`

@@ -1,7 +1,8 @@
 import unittest
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import aim
 
@@ -101,6 +102,32 @@ class DownloadCoreTests(unittest.TestCase):
             self.assertEqual(captured["cmd"][:3], ["hf", "download", "org/model"])
             self.assertIn("--revision", captured["cmd"])
             self.assertIn("a" * 40, captured["cmd"])
+
+    def test_huggingface_revision_lookup_returns_commit_and_lfs_hashes(self):
+        payload = {"sha": "commit-sha", "siblings": [{
+            "rfilename": "model.safetensors",
+            "lfs": {"oid": "sha256:" + "b" * 64, "size": 123},
+        }]}
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            result = aim._fetch_hf_revision_manifest("org/model", "main", "http://proxy")
+        self.assertEqual(result["resolved_revision"], "commit-sha")
+        self.assertEqual(result["files"]["model.safetensors"]["sha256"], "b" * 64)
+
+    def test_modelscope_revision_lookup_keeps_file_revisions_per_file(self):
+        payload = {"Data": {"Files": [{
+            "Path": "weights.bin", "Revision": "file-rev", "Sha256": "c" * 64, "Size": 99,
+        }]}}
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            result = aim._fetch_modelscope_revision_manifest("org/model", "master")
+        self.assertEqual(result["resolved_revision"], "")
+        self.assertEqual(result["files"]["weights.bin"]["file_revision"], "file-rev")
+        self.assertEqual(result["files"]["weights.bin"]["sha256"], "c" * 64)
 
 
 if __name__ == "__main__":
